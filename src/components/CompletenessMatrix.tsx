@@ -15,6 +15,15 @@ const GROUP_META: Record<
   startup: { title: '启动脚本与环境模板', icon: Terminal },
 };
 
+const STATUS_META: Record<
+  CompletenessCheckItem['status'],
+  { Icon: React.ComponentType<{ className?: string }>; color: string }
+> = {
+  pass: { Icon: CheckCircle2, color: 'text-emerald-600 dark:text-emerald-400' },
+  warn: { Icon: AlertCircle, color: 'text-amber-500 dark:text-amber-400' },
+  fail: { Icon: XCircle, color: 'text-rose-500 dark:text-rose-400' },
+};
+
 export const CompletenessMatrix: React.FC<CompletenessMatrixProps> = ({ report }) => {
   const groups: CompletenessCheckItem['group'][] = ['readme', 'dependencies', 'startup'];
 
@@ -66,18 +75,7 @@ export const CompletenessMatrix: React.FC<CompletenessMatrixProps> = ({ report }
 
               <div className="mt-3 space-y-2.5">
                 {items.map((item) => {
-                  const StatusIcon =
-                    item.status === 'pass'
-                      ? CheckCircle2
-                      : item.status === 'warn'
-                        ? AlertCircle
-                        : XCircle;
-                  const iconColor =
-                    item.status === 'pass'
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : item.status === 'warn'
-                        ? 'text-amber-500 dark:text-amber-400'
-                        : 'text-rose-500 dark:text-rose-400';
+                  const { Icon: StatusIcon, color: iconColor } = STATUS_META[item.status];
 
                   return (
                     <div

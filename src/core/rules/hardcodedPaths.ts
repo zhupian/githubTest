@@ -1,4 +1,5 @@
 import { getFileName, isDocOrTestPath, isIgnoredDirectoryPath } from '../fileFilter';
+import { applyTieredDeductions } from '../scoring';
 import type { Finding, RepoFileEntry, Severity } from '../../types/audit';
 
 export interface HardcodedPathResult {
@@ -32,13 +33,13 @@ const PATH_PATTERNS: PathPattern[] = [
   {
     ruleId: 'PATH_MACOS_USERS',
     label: 'macOS 本机用户目录绝对路径',
-    rx: /(?<![A-Za-z0-9_.:])(\/Users\/[A-Za-z0-9_.-]+(?:\/[^\s"'`<>|;,){\]]*)?)/,
+    rx: /(?<![A-Za-z0-9_.:])(\/Users\/[A-Za-z0-9_.-]+(?:\/[^\s"'`<>|;,){\]]*)?)(?![A-Za-z0-9_.-])/,
     baseSeverity: 'high',
   },
   {
     ruleId: 'PATH_LINUX_HOME',
     label: 'Linux 本机家目录绝对路径',
-    rx: /(?<![A-Za-z0-9_.:])(\/(?:home\/[A-Za-z0-9_.-]+|root|mnt\/[a-z]|Volumes\/[A-Za-z0-9_.-]+)(?:\/[^\s"'`<>|;,){\]]*)?)/,
+    rx: /(?<![A-Za-z0-9_.:])(\/(?:home\/[A-Za-z0-9_.-]+|root(?=\/|[^A-Za-z0-9_.-]|$)|mnt\/[a-z](?=\/|[^A-Za-z0-9_.-]|$)|Volumes\/[A-Za-z0-9_.-]+)(?:\/[^\s"'`<>|;,){\]]*)?)(?![A-Za-z0-9_.-])/,
     baseSeverity: 'high',
   },
   {
@@ -69,8 +70,7 @@ function isContainerOrCiFile(path: string): boolean {
 function isIgnorableLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return true;
-  if (trimmed.startsWith('#!')) return true; // shebang
-  // Pure URL line without local file paths
+  if (trimmed.startsWith('#!')) return true;
   if (/^https?:\/\//i.test(trimmed)) return true;
   return false;
 }
@@ -78,7 +78,6 @@ function isIgnorableLine(line: string): boolean {
 export function analyzeHardcodedPaths(files: RepoFileEntry[]): HardcodedPathResult {
   const findings: Finding[] = [];
   const hitFiles = new Set<string>();
-  const deductions: { reason: string; points: number }[] = [];
 
   const blobs = files.filter((f) => f.type === 'blob' && f.content && !isIgnoredDirectoryPath(f.path));
 
@@ -101,11 +100,8 @@ export function analyzeHardcodedPaths(files: RepoFileEntry[]): HardcodedPathResu
 
         const matchedPath = match[1] ?? match[0];
 
-        // Filter common false positives like http:// or regex character classes like [A-Z]:/
         if (/^https?:/i.test(matchedPath) || /^file:\/\//i.test(matchedPath)) continue;
-        // Ignore single-letter JS/TS type annotations or ternary like `a:/foo`
         if (pattern.ruleId === 'PATH_WIN_DRIVE' && /^[a-z]:\/[a-z]/i.test(matchedPath)) {
-          // Ensure drive letter is realistic (C-Z) or backslash, avoid regex literals like `x:/abc/`
           if (!/^[C-Zc-z]:(\\|\/)/.test(matchedPath)) continue;
           if (/^[C-Zc-z]:\/[^/]+\/[gimsuy]*$/.test(matchedPath)) continue;
         }
@@ -132,49 +128,41 @@ export function analyzeHardcodedPaths(files: RepoFileEntry[]): HardcodedPathResu
           isDocOrTest: docOrTest,
         });
 
-        // One path finding per line is sufficient
         break;
       }
     }
   }
 
-  // Score calculation
-  let score = 100;
-  const prodHigh = findings.filter((f) => !f.isDocOrTest && f.severity === 'high');
-  const prodMedium = findings.filter((f) => !f.isDocOrTest && f.severity === 'medium');
-  const docLow = findings.filter((f) => f.isDocOrTest);
+  const prodHighCount = findings.filter((f) => !f.isDocOrTest && f.severity === 'high').length;
+  const prodMediumCount = findings.filter((f) => !f.isDocOrTest && f.severity === 'medium').length;
+  const docLowCount = findings.filter((f) => f.isDocOrTest).length;
 
-  if (prodHigh.length > 0) {
-    const drop = Math.min(68, 22 + (prodHigh.length - 1) * 12);
-    score -= drop;
-    deductions.push({
-      reason: `源码/配置中存在 ${prodHigh.length} 处高危本机绝对路径（C:\\、/Users/ 等）`,
-      points: drop,
-    });
-  }
-
-  if (prodMedium.length > 0) {
-    const drop = Math.min(24, prodMedium.length * 8);
-    score -= drop;
-    deductions.push({
-      reason: `源码/配置中存在 ${prodMedium.length} 处宿主机系统绝对路径`,
-      points: drop,
-    });
-  }
-
-  if (docLow.length > 0 && prodHigh.length === 0) {
-    const drop = Math.min(8, docLow.length * 2);
-    score -= drop;
-    deductions.push({
-      reason: `文档或测试文件中包含 ${docLow.length} 处绝对路径示例（已降权）`,
-      points: drop,
-    });
-  }
+  const { score, deductions } = applyTieredDeductions(100, [
+    {
+      count: prodHighCount,
+      base: 22,
+      perExtra: 12,
+      cap: 68,
+      reason: (c) => `源码/配置中存在 ${c} 处高危本机绝对路径（C:\\、/Users/ 等）`,
+    },
+    {
+      count: prodMediumCount,
+      base: 8,
+      cap: 24,
+      reason: (c) => `源码/配置中存在 ${c} 处宿主机系统绝对路径`,
+    },
+    {
+      count: prodHighCount === 0 ? docLowCount : 0,
+      base: 2,
+      cap: 8,
+      reason: (c) => `文档或测试文件中包含 ${c} 处绝对路径示例（已降权）`,
+    },
+  ]);
 
   return {
     findings,
     hardcodedPathFiles: Array.from(hitFiles),
-    score: Math.max(0, Math.min(100, score)),
+    score,
     deductions,
   };
 }

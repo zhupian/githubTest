@@ -1,18 +1,16 @@
+import { redactSecretsInText } from '../core/rules/secrets';
+import { CATEGORY_META, SEVERITY_META } from '../data/riskMeta';
 import type { AuditReport } from '../types/audit';
 
-const SEVERITY_LABEL: Record<string, string> = {
-  critical: '高危阻断',
-  high: '高风险',
-  medium: '中风险',
-  low: '低风险',
-};
-
-const CATEGORY_LABEL: Record<string, string> = {
-  completeness: '工程完整度',
-  windows: 'Windows 脚本',
-  paths: '硬编码路径',
-  secrets: '密钥与安全',
-};
+export function sanitizeReportForOutput(report: AuditReport): AuditReport {
+  return {
+    ...report,
+    stats: {
+      ...report.stats,
+      readmeExcerpt: redactSecretsInText(report.stats.readmeExcerpt),
+    },
+  };
+}
 
 export function generateMarkdownReport(report: AuditReport): string {
   const lines: string[] = [];
@@ -52,8 +50,8 @@ export function generateMarkdownReport(report: AuditReport): string {
   } else {
     for (const f of report.findings) {
       const loc = f.filePath ? `\`${f.filePath}${f.lineNumber ? `:${f.lineNumber}` : ''}\`` : '全局';
-      lines.push(`### [${SEVERITY_LABEL[f.severity] ?? f.severity}] ${f.title}`);
-      lines.push(`- **类别**：${CATEGORY_LABEL[f.category] ?? f.category} | **定位**：${loc}`);
+      lines.push(`### [${SEVERITY_META[f.severity].label}] ${f.title}`);
+      lines.push(`- **类别**：${CATEGORY_META[f.category].label} | **定位**：${loc}`);
       lines.push(`- **说明**：${f.description}`);
       if (f.snippet) {
         lines.push(`- **脱敏片段**：\`${f.snippet.replace(/`/g, '\\`')}\``);
@@ -67,6 +65,15 @@ export function generateMarkdownReport(report: AuditReport): string {
   lines.push('');
   lines.push(report.offlineAdvice.summary);
   lines.push('');
+
+  if (report.offlineAdvice.blockers.length > 0) {
+    lines.push('### 接入阻塞项');
+    for (const blocker of report.offlineAdvice.blockers) {
+      lines.push(`- ${blocker}`);
+    }
+    lines.push('');
+  }
+
   for (const step of report.offlineAdvice.actionPlan) {
     lines.push(`- **[${step.priority}] ${step.title}**：${step.detail}`);
     if (step.command) {
@@ -101,7 +108,7 @@ function triggerDownload(content: string, filename: string, mimeType: string) {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function downloadMarkdownReport(report: AuditReport) {
@@ -112,6 +119,7 @@ export function downloadMarkdownReport(report: AuditReport) {
 
 export function downloadJsonReport(report: AuditReport) {
   const safeName = report.repo.name.replace(/[^A-Za-z0-9_.-]+/g, '-');
-  const json = JSON.stringify(report, null, 2);
+  const safeReport = sanitizeReportForOutput(report);
+  const json = JSON.stringify(safeReport, null, 2);
   triggerDownload(json, `repo-checkup-${safeName}.json`, 'application/json;charset=utf-8');
 }

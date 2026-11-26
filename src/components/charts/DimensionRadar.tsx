@@ -5,16 +5,29 @@ interface DimensionRadarProps {
   dimensions: DimensionScore[];
 }
 
+const SCORE_TIERS = [
+  { min: 85, stroke: '#10b981', bar: 'bg-emerald-500' },
+  { min: 65, stroke: '#2563eb', bar: 'bg-blue-500' },
+  { min: 45, stroke: '#f59e0b', bar: 'bg-amber-500' },
+  { min: 0, stroke: '#e11d48', bar: 'bg-rose-500' },
+] as const;
+
+function getScoreTier(score: number) {
+  return SCORE_TIERS.find((tier) => score >= tier.min) ?? SCORE_TIERS[SCORE_TIERS.length - 1];
+}
+
 export const DimensionRadar: React.FC<DimensionRadarProps> = ({ dimensions }) => {
   const [activeKey, setActiveKey] = useState<string | null>(null);
 
-  const cx = 130;
+  const cx = 135;
   const cy = 112;
-  const maxR = 72;
-  const count = dimensions.length;
+  const maxR = 68;
+  const count = Math.max(1, dimensions.length);
+
+  const getAngle = (index: number) => -Math.PI / 2 + (index * 2 * Math.PI) / count;
 
   const getPoint = (index: number, ratio: number) => {
-    const angle = -Math.PI / 2 + (index * 2 * Math.PI) / count;
+    const angle = getAngle(index);
     return {
       x: cx + Math.cos(angle) * maxR * ratio,
       y: cy + Math.sin(angle) * maxR * ratio,
@@ -37,8 +50,7 @@ export const DimensionRadar: React.FC<DimensionRadarProps> = ({ dimensions }) =>
       </div>
 
       <div className="my-1 flex flex-col items-center gap-3 sm:flex-row">
-        <svg viewBox="0 0 260 224" className="h-48 w-56 shrink-0">
-          {/* Reference grid polygons */}
+        <svg viewBox="0 0 270 224" className="h-48 w-60 shrink-0 overflow-visible">
           {levels.map((lvl) => {
             const poly = dimensions
               .map((_, i) => {
@@ -58,7 +70,6 @@ export const DimensionRadar: React.FC<DimensionRadarProps> = ({ dimensions }) =>
             );
           })}
 
-          {/* Axis spokes */}
           {dimensions.map((d, i) => {
             const outer = getPoint(i, 1);
             return (
@@ -75,7 +86,6 @@ export const DimensionRadar: React.FC<DimensionRadarProps> = ({ dimensions }) =>
             );
           })}
 
-          {/* Score area polygon */}
           <polygon
             points={dataPolygon}
             fill="rgba(37, 99, 235, 0.16)"
@@ -84,12 +94,10 @@ export const DimensionRadar: React.FC<DimensionRadarProps> = ({ dimensions }) =>
             strokeLinejoin="round"
           />
 
-          {/* Interactive vertices */}
           {dimensions.map((d, i) => {
             const pt = dataPoints[i];
             const isActive = activeDim?.key === d.key;
-            const color =
-              d.score >= 85 ? '#10b981' : d.score >= 65 ? '#2563eb' : d.score >= 45 ? '#f59e0b' : '#e11d48';
+            const color = getScoreTier(d.score).stroke;
             return (
               <g
                 key={d.key}
@@ -109,14 +117,14 @@ export const DimensionRadar: React.FC<DimensionRadarProps> = ({ dimensions }) =>
             );
           })}
 
-          {/* Labels positioned around the 4 cardinal axes */}
           {dimensions.map((d, i) => {
-            const labelPos = [
-              { x: cx, y: 20, anchor: 'middle' as const },
-              { x: 248, y: cy + 4, anchor: 'end' as const },
-              { x: cx, y: 212, anchor: 'middle' as const },
-              { x: 12, y: cy + 4, anchor: 'start' as const },
-            ][i] ?? { x: cx, y: cy, anchor: 'middle' as const };
+            const angle = getAngle(i);
+            const cos = Math.cos(angle);
+            const sin = Math.sin(angle);
+            const lx = cx + cos * (maxR + 18);
+            const ly = cy + sin * (maxR + 20) + (Math.abs(sin) < 0.25 ? 4 : sin > 0 ? 6 : 0);
+            const anchor: 'start' | 'middle' | 'end' =
+              cos > 0.3 ? 'start' : cos < -0.3 ? 'end' : 'middle';
             const isActive = activeDim?.key === d.key;
             return (
               <g
@@ -126,10 +134,10 @@ export const DimensionRadar: React.FC<DimensionRadarProps> = ({ dimensions }) =>
                 onClick={() => setActiveKey(d.key)}
               >
                 <text
-                  x={labelPos.x}
-                  y={labelPos.y}
-                  textAnchor={labelPos.anchor}
-                  className={`text-[11px] font-medium ${
+                  x={lx}
+                  y={ly}
+                  textAnchor={anchor}
+                  className={`text-[10.5px] font-medium ${
                     isActive
                       ? 'fill-blue-600 font-semibold dark:fill-blue-400'
                       : 'fill-slate-600 dark:fill-slate-300'
@@ -142,18 +150,10 @@ export const DimensionRadar: React.FC<DimensionRadarProps> = ({ dimensions }) =>
           })}
         </svg>
 
-        {/* Dimension quick list & deduction preview */}
         <div className="flex w-full flex-1 flex-col gap-2">
           {dimensions.map((dim) => {
             const selected = activeDim?.key === dim.key;
-            const barColor =
-              dim.score >= 85
-                ? 'bg-emerald-500'
-                : dim.score >= 65
-                  ? 'bg-blue-500'
-                  : dim.score >= 45
-                    ? 'bg-amber-500'
-                    : 'bg-rose-500';
+            const barColor = getScoreTier(dim.score).bar;
             return (
               <button
                 key={dim.key}

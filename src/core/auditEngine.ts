@@ -19,6 +19,24 @@ const SEVERITY_ORDER: Record<Severity, number> = {
   low: 3,
 };
 
+function describeCompleteness(score: number): string {
+  if (score >= 85) return 'README、依赖清单与启动配置齐备';
+  if (score >= 60) return '基础骨架存在，但部分接入说明或脚手架不完整';
+  return '关键文档、依赖清单或启动入口缺失严重';
+}
+
+function describeWindows(scriptCount: number, totalFindings: number): string {
+  if (totalFindings === 0) return '未发现 Windows 专用脚本或命令依赖';
+  const pkgSyntaxCount = Math.max(0, totalFindings - scriptCount);
+  if (scriptCount > 0 && pkgSyntaxCount > 0) {
+    return `检出 ${scriptCount} 个 Windows 专用脚本与 ${pkgSyntaxCount} 处 Windows 命令语法`;
+  }
+  if (scriptCount > 0) {
+    return `检出 ${scriptCount} 个 Windows 专用脚本`;
+  }
+  return `检出 ${pkgSyntaxCount} 处 package.json Windows 专属命令语法`;
+}
+
 function buildOfflineAdvice(
   findings: Finding[],
   completeness: ReturnType<typeof analyzeCompleteness>,
@@ -131,39 +149,28 @@ export function runRepositoryAudit(snapshot: RepoSnapshot): AuditReport {
   const paths = analyzeHardcodedPaths(snapshot.files);
   const secrets = analyzeSecrets(snapshot.files);
 
-  const dimensions: DimensionScore[] = [
+  const rawDimensions: Array<Omit<DimensionScore, 'weightedScore'>> = [
     {
       key: 'completeness',
       label: '工程完整度',
       weight: 0.35,
       score: completeness.score,
-      weightedScore: Number((completeness.score * 0.35).toFixed(1)),
       deductions: completeness.deductions,
-      summary:
-        completeness.score >= 85
-          ? 'README、依赖清单与启动配置齐备'
-          : completeness.score >= 60
-            ? '基础骨架存在，但部分接入说明或脚手架不完整'
-            : '关键文档、依赖清单或启动入口缺失严重',
+      summary: describeCompleteness(completeness.score),
     },
     {
       key: 'windows',
       label: '跨平台兼容',
       weight: 0.2,
       score: windows.score,
-      weightedScore: Number((windows.score * 0.2).toFixed(1)),
       deductions: windows.deductions,
-      summary:
-        windows.windowsScripts.length === 0 && windows.score === 100
-          ? '未发现 Windows 专用脚本或命令依赖'
-          : `检出 ${windows.windowsScripts.length} 个 Windows 专用脚本`,
+      summary: describeWindows(windows.windowsScripts.length, windows.findings.length),
     },
     {
       key: 'paths',
       label: '路径可移植性',
       weight: 0.2,
       score: paths.score,
-      weightedScore: Number((paths.score * 0.2).toFixed(1)),
       deductions: paths.deductions,
       summary:
         paths.findings.length === 0
@@ -175,7 +182,6 @@ export function runRepositoryAudit(snapshot: RepoSnapshot): AuditReport {
       label: '密钥与安全合规',
       weight: 0.25,
       score: secrets.score,
-      weightedScore: Number((secrets.score * 0.25).toFixed(1)),
       deductions: secrets.deductions,
       summary:
         secrets.findings.length === 0
@@ -183,6 +189,11 @@ export function runRepositoryAudit(snapshot: RepoSnapshot): AuditReport {
           : `涉及 ${secrets.secretFiles.length} 个文件共 ${secrets.findings.length} 项安全告警`,
     },
   ];
+
+  const dimensions: DimensionScore[] = rawDimensions.map((dim) => ({
+    ...dim,
+    weightedScore: Number((dim.score * dim.weight).toFixed(1)),
+  }));
 
   const rawWeightedScore = Math.round(
     dimensions.reduce((acc, dim) => acc + dim.score * dim.weight, 0),
@@ -194,11 +205,13 @@ export function runRepositoryAudit(snapshot: RepoSnapshot): AuditReport {
 
   if (secrets.hasCriticalSecret) {
     const capLimit = secrets.criticalCount >= 2 ? 48 : 55;
+    cappedByCritical = true;
     if (overallScore > capLimit) {
       overallScore = capLimit;
+      capReason = `检出 ${secrets.criticalCount} 项高危密钥/私钥/.env 入库风险，触发安全熔断（封顶 ${capLimit} 分）`;
+    } else {
+      capReason = `检出 ${secrets.criticalCount} 项高危密钥/私钥/.env 入库风险（加权原分 ${overallScore} 分已低于熔断线 ${capLimit} 分，判定高危阻断）`;
     }
-    cappedByCritical = true;
-    capReason = `检出 ${secrets.criticalCount} 项高危密钥/私钥/.env 入库风险，触发安全熔断（封顶 ${capLimit} 分）`;
   }
 
   let grade: AuditReport['grade'];

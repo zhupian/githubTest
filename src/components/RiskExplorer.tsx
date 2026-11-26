@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -10,6 +10,12 @@ import {
   CheckCircle2,
   Wrench,
 } from 'lucide-react';
+import {
+  CATEGORY_META,
+  CATEGORY_ORDER_LIST,
+  SEVERITY_META,
+  SEVERITY_ORDER_LIST,
+} from '../data/riskMeta';
 import type { Finding, RiskCategory, Severity } from '../types/audit';
 
 interface RiskExplorerProps {
@@ -20,33 +26,11 @@ interface RiskExplorerProps {
   onChangeCategory: (cat: RiskCategory | 'all') => void;
 }
 
-const SEV_META: Record<Severity, { label: string; badge: string }> = {
-  critical: {
-    label: '高危阻断',
-    badge: 'bg-rose-100 text-rose-800 border-rose-200 dark:bg-rose-950/70 dark:text-rose-300 dark:border-rose-800',
-  },
-  high: {
-    label: '高风险',
-    badge: 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-950/70 dark:text-orange-300 dark:border-orange-800',
-  },
-  medium: {
-    label: '中风险',
-    badge: 'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-800',
-  },
-  low: {
-    label: '低风险',
-    badge: 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
-  },
-};
-
-const CAT_META: Record<
-  RiskCategory,
-  { label: string; icon: React.ComponentType<{ className?: string }> }
-> = {
-  secrets: { label: '密钥安全', icon: KeyRound },
-  windows: { label: 'Windows 脚本', icon: Monitor },
-  paths: { label: '硬编码路径', icon: FolderTree },
-  completeness: { label: '工程完整度', icon: FileWarning },
+const CAT_ICONS: Record<RiskCategory, React.ComponentType<{ className?: string }>> = {
+  secrets: KeyRound,
+  windows: Monitor,
+  paths: FolderTree,
+  completeness: FileWarning,
 };
 
 export const RiskExplorer: React.FC<RiskExplorerProps> = ({
@@ -57,11 +41,13 @@ export const RiskExplorer: React.FC<RiskExplorerProps> = ({
   onChangeCategory,
 }) => {
   const [query, setQuery] = useState('');
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => {
-    const initial = new Set<string>();
-    findings.slice(0, 3).forEach((f) => initial.add(f.id));
-    return initial;
-  });
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(
+    () => new Set(findings.slice(0, 3).map((f) => f.id)),
+  );
+
+  useEffect(() => {
+    setExpandedIds(new Set(findings.slice(0, 3).map((f) => f.id)));
+  }, [findings]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -117,7 +103,7 @@ export const RiskExplorer: React.FC<RiskExplorerProps> = ({
       {/* Filter bars */}
       <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3.5 dark:border-slate-800">
         <div className="flex flex-wrap items-center gap-1.5">
-          {(['all', 'critical', 'high', 'medium', 'low'] as const).map((sev) => {
+          {(['all', ...SEVERITY_ORDER_LIST] as const).map((sev) => {
             const active = severityFilter === sev;
             const count =
               sev === 'all' ? findings.length : findings.filter((f) => f.severity === sev).length;
@@ -132,14 +118,14 @@ export const RiskExplorer: React.FC<RiskExplorerProps> = ({
                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
                 }`}
               >
-                {sev === 'all' ? '全部等级' : SEV_META[sev].label} ({count})
+                {sev === 'all' ? '全部等级' : SEVERITY_META[sev].label} ({count})
               </button>
             );
           })}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {(['all', 'secrets', 'windows', 'paths', 'completeness'] as const).map((cat) => {
+          {(['all', ...CATEGORY_ORDER_LIST] as const).map((cat) => {
             const active = categoryFilter === cat;
             return (
               <button
@@ -152,7 +138,7 @@ export const RiskExplorer: React.FC<RiskExplorerProps> = ({
                     : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
                 }`}
               >
-                {cat === 'all' ? '全部分类' : CAT_META[cat].label}
+                {cat === 'all' ? '全部分类' : CATEGORY_META[cat].shortLabel}
               </button>
             );
           })}
@@ -184,9 +170,9 @@ export const RiskExplorer: React.FC<RiskExplorerProps> = ({
         ) : (
           filtered.map((finding) => {
             const expanded = expandedIds.has(finding.id);
-            const sevMeta = SEV_META[finding.severity];
-            const catMeta = CAT_META[finding.category];
-            const CatIcon = catMeta.icon;
+            const sevMeta = SEVERITY_META[finding.severity];
+            const catMeta = CATEGORY_META[finding.category];
+            const CatIcon = CAT_ICONS[finding.category];
 
             return (
               <div
@@ -215,7 +201,7 @@ export const RiskExplorer: React.FC<RiskExplorerProps> = ({
                       </span>
                       <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                         <CatIcon className="h-3 w-3" />
-                        {catMeta.label}
+                        {catMeta.shortLabel}
                       </span>
                       {finding.isDocOrTest && (
                         <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-300">

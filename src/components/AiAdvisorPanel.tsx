@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bot,
   Check,
@@ -10,13 +10,19 @@ import {
   Sliders,
 } from 'lucide-react';
 import { AI_PROVIDER_PRESETS, streamAiReview } from '../services/aiAdvisor';
-import type { AiProviderConfig, AiReviewResult, AuditReport } from '../types/audit';
+import type { ActionStep, AiProviderConfig, AiReviewResult, AuditReport } from '../types/audit';
 import { loadAiSettings, saveAiSettings } from '../utils/storage';
 
 interface AiAdvisorPanelProps {
   report: AuditReport;
   onSaveAiReview: (review: AiReviewResult) => void;
 }
+
+const PRIO_TONE: Record<ActionStep['priority'], string> = {
+  P0: 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300',
+  P1: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
+  P2: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+};
 
 /** Lightweight safe Markdown block renderer (no raw HTML injection). */
 const SimpleMarkdown: React.FC<{ text: string }> = ({ text }) => {
@@ -96,7 +102,10 @@ const SimpleMarkdown: React.FC<{ text: string }> = ({ text }) => {
       );
     } else if (/^[-*]\s+/.test(trimmed)) {
       blocks.push(
-        <div key={idx} className="mt-1 flex items-start gap-2 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+        <div
+          key={idx}
+          className="mt-1 flex items-start gap-2 text-xs leading-relaxed text-slate-700 dark:text-slate-300"
+        >
           <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500" />
           <span>{renderInline(trimmed.replace(/^[-*]\s+/, ''))}</span>
         </div>,
@@ -125,13 +134,13 @@ const SimpleMarkdown: React.FC<{ text: string }> = ({ text }) => {
 };
 
 export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({ report, onSaveAiReview }) => {
-  const initial = loadAiSettings();
+  const [initialSettings] = useState(loadAiSettings);
   const [config, setConfig] = useState<AiProviderConfig>({
-    baseUrl: initial.baseUrl,
-    model: initial.model,
-    apiKey: initial.apiKey ?? '',
+    baseUrl: initialSettings.baseUrl,
+    model: initialSettings.model,
+    apiKey: initialSettings.apiKey ?? '',
   });
-  const [rememberKey, setRememberKey] = useState(initial.rememberKey);
+  const [rememberKey, setRememberKey] = useState(initialSettings.rememberKey);
   const [showConfig, setShowConfig] = useState(!report.aiReview);
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState('');
@@ -139,12 +148,37 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({ report, onSaveAi
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeReportIdRef = useRef(report.id);
+
+  useEffect(() => {
+    activeReportIdRef.current = report.id;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setStreaming(false);
+    setStreamText('');
+    setError(null);
+    setShowConfig(!report.aiReview);
+  }, [report.id]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const matchedPreset = AI_PROVIDER_PRESETS.find((p) => p.baseUrl === config.baseUrl);
+  const requiresKey = matchedPreset ? matchedPreset.requiresKey : false;
 
   const copyText = async (id: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
-      setTimeout(() => setCopiedId(null), 1600);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedId(null), 1600);
     } catch {
       // ignore clipboard errors
     }
@@ -152,21 +186,33 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({ report, onSaveAi
 
   const handleGenerate = async () => {
     setError(null);
+    if (requiresKey && !config.apiKey.trim()) {
+      setError(`当前服务商（${matchedPreset?.label ?? '云端模型'}）需要填写 API Key 才能调用。`);
+      return;
+    }
+
     saveAiSettings(config, rememberKey);
 
+    const requestReportId = report.id;
     const controller = new AbortController();
     abortRef.current = controller;
     setStreaming(true);
     setStreamText('');
 
+    let latestChunk = '';
     try {
       const full = await streamAiReview(
         report,
         config,
-        (acc) => setStreamText(acc),
+        (acc) => {
+          latestChunk = acc;
+          if (activeReportIdRef.current === requestReportId) {
+            setStreamText(acc);
+          }
+        },
         controller.signal,
       );
-      if (full.trim()) {
+      if (full.trim() && !controller.signal.aborted && activeReportIdRef.current === requestReportId) {
         onSaveAiReview({
           model: config.model,
           generatedAt: new Date().toISOString(),
@@ -174,10 +220,24 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({ report, onSaveAi
         });
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'AI 生成失败');
+      if (controller.signal.aborted) {
+        if (latestChunk.trim() && activeReportIdRef.current === requestReportId) {
+          onSaveAiReview({
+            model: config.model,
+            generatedAt: new Date().toISOString(),
+            content: `${latestChunk}\n\n（已手动停止生成）`,
+          });
+        }
+      } else if (activeReportIdRef.current === requestReportId) {
+        setError(err instanceof Error ? err.message : 'AI 生成失败');
+      }
     } finally {
-      setStreaming(false);
-      abortRef.current = null;
+      if (activeReportIdRef.current === requestReportId) {
+        setStreaming(false);
+      }
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
     }
   };
 
@@ -222,50 +282,43 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({ report, onSaveAi
         )}
 
         <div className="mt-3.5 space-y-2.5">
-          {report.offlineAdvice.actionPlan.map((step, idx) => {
-            const prioTone =
-              step.priority === 'P0'
-                ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
-                : step.priority === 'P1'
-                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                  : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300';
-
-            return (
-              <div
-                key={idx}
-                className="rounded-xl border border-slate-100 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-800/40"
-              >
-                <div className="flex items-center gap-2">
-                  <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${prioTone}`}>
-                    {step.priority}
-                  </span>
-                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    {step.title}
-                  </span>
-                </div>
-                <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                  {step.detail}
-                </p>
-                {step.command && (
-                  <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 dark:bg-slate-950">
-                    <code className="truncate">{step.command}</code>
-                    <button
-                      type="button"
-                      onClick={() => copyText(`cmd-${idx}`, step.command!)}
-                      className="shrink-0 text-slate-400 hover:text-white"
-                      title="复制命令"
-                    >
-                      {copiedId === `cmd-${idx}` ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-400" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                  </div>
-                )}
+          {report.offlineAdvice.actionPlan.map((step, idx) => (
+            <div
+              key={idx}
+              className="rounded-xl border border-slate-100 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-800/40"
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${PRIO_TONE[step.priority]}`}
+                >
+                  {step.priority}
+                </span>
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  {step.title}
+                </span>
               </div>
-            );
-          })}
+              <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                {step.detail}
+              </p>
+              {step.command && (
+                <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100 dark:bg-slate-950">
+                  <code className="truncate">{step.command}</code>
+                  <button
+                    type="button"
+                    onClick={() => copyText(`cmd-${idx}`, step.command!)}
+                    className="shrink-0 text-slate-400 hover:text-white"
+                    title="复制命令"
+                  >
+                    {copiedId === `cmd-${idx}` ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
         </div>
 
         {report.offlineAdvice.suggestedEnvExample && (
@@ -307,14 +360,27 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({ report, onSaveAi
             </h2>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowConfig((v) => !v)}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            <Sliders className="h-3 w-3" />
-            {showConfig ? '收起配置' : '接口配置'}
-          </button>
+          <div className="flex items-center gap-2">
+            {streaming && (
+              <button
+                type="button"
+                onClick={handleStop}
+                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-700"
+              >
+                <Square className="h-3 w-3 fill-current" />
+                停止生成
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={streaming}
+              onClick={() => setShowConfig((v) => !v)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              <Sliders className="h-3 w-3" />
+              {showConfig ? '收起配置' : '接口配置'}
+            </button>
+          </div>
         </div>
 
         <div className="mt-2 flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-400">
@@ -331,13 +397,16 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({ report, onSaveAi
                   <button
                     key={preset.id}
                     type="button"
-                    onClick={() =>
-                      setConfig((prev) => ({
-                        ...prev,
+                    onClick={() => {
+                      const nextConfig: AiProviderConfig = {
                         baseUrl: preset.baseUrl,
                         model: preset.defaultModel,
-                      }))
-                    }
+                        apiKey: config.baseUrl === preset.baseUrl ? config.apiKey : '',
+                      };
+                      setConfig(nextConfig);
+                      saveAiSettings(nextConfig, rememberKey);
+                      setError(null);
+                    }}
                     className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                       active
                         ? 'bg-indigo-600 text-white'
@@ -378,13 +447,17 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({ report, onSaveAi
 
             <div className="mt-2.5">
               <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                API Key（本地 Ollama 可留空）
+                API Key{requiresKey ? '（必填）' : '（当前预设可留空）'}
               </label>
               <input
                 type="password"
                 value={config.apiKey}
                 onChange={(e) => setConfig((p) => ({ ...p, apiKey: e.target.value }))}
-                placeholder="sk-...（直连目标接口，不经过任何中转后端）"
+                placeholder={
+                  requiresKey
+                    ? 'sk-...（直连目标接口，不经过任何中转后端）'
+                    : '本地 Ollama 无需填写 Key'
+                }
                 className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
               />
             </div>
@@ -394,10 +467,14 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({ report, onSaveAi
                 <input
                   type="checkbox"
                   checked={rememberKey}
-                  onChange={(e) => setRememberKey(e.target.checked)}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setRememberKey(next);
+                    saveAiSettings(config, next);
+                  }}
                   className="rounded border-slate-300 accent-indigo-600"
                 />
-                在当前浏览器本地记住 Key
+                持久记住 Key（否则仅在当前标签页会话有效）
               </label>
 
               {streaming ? (
@@ -434,7 +511,7 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({ report, onSaveAi
             <div>
               <div className="mb-2 flex items-center justify-between border-b border-slate-200/70 pb-2 text-[11px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
                 <span>
-                  模型：{report.aiReview?.model || config.model}
+                  模型：{streaming ? config.model : report.aiReview?.model || config.model}
                   {streaming ? '（流式生成中...）' : ''}
                 </span>
                 {!streaming && (

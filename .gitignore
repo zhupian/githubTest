@@ -3,4 +3,7 @@ dist
 dist-single
 .tmp
 *.local
+.env
+.env.*
+!.env.example
 .DS_Store

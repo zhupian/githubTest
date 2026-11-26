@@ -1,25 +1,50 @@
+import { redactSecretsInText } from '../core/rules/secrets';
 import type { AiProviderConfig, AuditReport } from '../types/audit';
 
 const HISTORY_KEY = 'repocheckup.history.v1';
 const AI_CONFIG_KEY = 'repocheckup.aiconfig.v1';
+const AI_SESSION_KEY = 'repocheckup.aisession.key.v1';
 const THEME_KEY = 'repocheckup.theme.v1';
 const MAX_HISTORY = 12;
+
+function isValidAuditReport(item: unknown): item is AuditReport {
+  if (!item || typeof item !== 'object') return false;
+  const r = item as Partial<AuditReport>;
+  return (
+    typeof r.id === 'string' &&
+    typeof r.overallScore === 'number' &&
+    Boolean(r.repo && typeof r.repo.fullName === 'string') &&
+    Array.isArray(r.dimensions) &&
+    Array.isArray(r.findings) &&
+    Array.isArray(r.completenessItems) &&
+    Boolean(r.stats && Array.isArray(r.stats.secretFiles)) &&
+    Boolean(r.offlineAdvice && Array.isArray(r.offlineAdvice.actionPlan))
+  );
+}
 
 export function loadHistory(): AuditReport[] {
   try {
     const raw = localStorage.getItem(HISTORY_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as AuditReport[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isValidAuditReport);
   } catch {
     return [];
   }
 }
 
 export function saveReportToHistory(report: AuditReport): AuditReport[] {
+  const safeReport: AuditReport = {
+    ...report,
+    stats: {
+      ...report.stats,
+      readmeExcerpt: redactSecretsInText(report.stats.readmeExcerpt),
+    },
+  };
   const prev = loadHistory();
-  const filtered = prev.filter((item) => item.id !== report.id);
-  const next = [report, ...filtered].slice(0, MAX_HISTORY);
+  const filtered = prev.filter((item) => item.id !== safeReport.id);
+  const next = [safeReport, ...filtered].slice(0, MAX_HISTORY);
   try {
     localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
   } catch {
@@ -55,28 +80,29 @@ export interface StoredAiSettings {
 }
 
 export function loadAiSettings(): StoredAiSettings {
+  const fallback: StoredAiSettings = {
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    rememberKey: false,
+    apiKey: '',
+  };
+
   try {
     const raw = localStorage.getItem(AI_CONFIG_KEY);
+    const sessionKey = sessionStorage.getItem(AI_SESSION_KEY) ?? '';
     if (!raw) {
-      return {
-        baseUrl: 'https://api.deepseek.com/v1',
-        model: 'deepseek-chat',
-        rememberKey: false,
-      };
+      return { ...fallback, apiKey: sessionKey };
     }
     const parsed = JSON.parse(raw) as Partial<StoredAiSettings>;
+    const rememberKey = Boolean(parsed.rememberKey);
     return {
-      baseUrl: parsed.baseUrl || 'https://api.deepseek.com/v1',
-      model: parsed.model || 'deepseek-chat',
-      rememberKey: Boolean(parsed.rememberKey),
-      apiKey: parsed.rememberKey ? parsed.apiKey || '' : '',
+      baseUrl: parsed.baseUrl || fallback.baseUrl,
+      model: parsed.model || fallback.model,
+      rememberKey,
+      apiKey: rememberKey ? parsed.apiKey || sessionKey : sessionKey,
     };
   } catch {
-    return {
-      baseUrl: 'https://api.deepseek.com/v1',
-      model: 'deepseek-chat',
-      rememberKey: false,
-    };
+    return fallback;
   }
 }
 
@@ -89,6 +115,12 @@ export function saveAiSettings(config: AiProviderConfig, rememberKey: boolean) {
       ...(rememberKey ? { apiKey: config.apiKey } : {}),
     };
     localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(payload));
+
+    if (config.apiKey.trim()) {
+      sessionStorage.setItem(AI_SESSION_KEY, config.apiKey);
+    } else {
+      sessionStorage.removeItem(AI_SESSION_KEY);
+    }
   } catch {
     // ignore
   }

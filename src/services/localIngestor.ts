@@ -1,6 +1,18 @@
 import JSZip from 'jszip';
-import { normalizeRepoPath, selectFilesToFetch } from '../core/fileFilter';
+import { MAX_TEXT_FILE_BYTES, normalizeRepoPath, selectFilesToFetch } from '../core/fileFilter';
 import type { RepoFileEntry, RepoSnapshot, ScanProgress } from '../types/audit';
+
+export interface LocalFileItem {
+  file: File;
+  relativePath: string;
+}
+
+export interface LocalIngestOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: ScanProgress) => void;
+  maxContentFiles?: number;
+  concurrency?: number;
+}
 
 function stripCommonRoot(paths: string[]): { rootName: string | null; stripPrefix: string } {
   if (paths.length === 0) return { rootName: null, stripPrefix: '' };
@@ -14,39 +26,77 @@ function stripCommonRoot(paths: string[]): { rootName: string | null; stripPrefi
   return { rootName: prefix.slice(0, -1), stripPrefix: prefix };
 }
 
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) {
+    throw new Error('已取消扫描。');
+  }
+}
+
+async function runBoundedPool<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  let cursor = 0;
+  const runner = async () => {
+    while (cursor < items.length) {
+      if (signal?.aborted) return;
+      const idx = cursor++;
+      await worker(items[idx]);
+    }
+  };
+  const workers = Array.from({ length: Math.min(concurrency, Math.max(1, items.length)) }, () =>
+    runner(),
+  );
+  await Promise.all(workers);
+  throwIfAborted(signal);
+}
+
+function isLocalFileItem(item: File | LocalFileItem): item is LocalFileItem {
+  return 'file' in item && 'relativePath' in item;
+}
+
 export async function ingestLocalFolder(
-  fileList: FileList | File[],
-  onProgress?: (progress: ScanProgress) => void,
-  maxContentFiles = 500,
+  input: FileList | File[] | LocalFileItem[],
+  options: LocalIngestOptions = {},
 ): Promise<RepoSnapshot> {
-  const rawFiles = Array.from(fileList);
-  if (rawFiles.length === 0) {
+  const { signal, onProgress, maxContentFiles = 500, concurrency = 8 } = options;
+
+  const rawItems: Array<File | LocalFileItem> = Array.isArray(input) ? input : Array.from(input);
+  const normalizedItems: LocalFileItem[] = rawItems.map((item) => {
+    if (isLocalFileItem(item)) {
+      return { file: item.file, relativePath: normalizeRepoPath(item.relativePath) };
+    }
+    const rawRel = (item as File & { webkitRelativePath?: string }).webkitRelativePath || item.name;
+    return { file: item, relativePath: normalizeRepoPath(rawRel) };
+  });
+
+  if (normalizedItems.length === 0) {
     throw new Error('未选择任何文件。');
   }
 
+  throwIfAborted(signal);
+
   onProgress?.({
     stage: 'fetching-tree',
-    message: `正在索引本地目录（共 ${rawFiles.length} 个文件）...`,
+    message: `正在索引本地目录（共 ${normalizedItems.length} 个文件）...`,
     current: 0,
-    total: rawFiles.length,
+    total: normalizedItems.length,
   });
 
-  const rawPaths = rawFiles.map((f) =>
-    normalizeRepoPath((f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name),
-  );
-  const { rootName, stripPrefix } = stripCommonRoot(rawPaths);
+  const { rootName, stripPrefix } = stripCommonRoot(normalizedItems.map((i) => i.relativePath));
 
   const fileLookup = new Map<string, File>();
   const allEntries: RepoFileEntry[] = [];
 
-  for (let i = 0; i < rawFiles.length; i++) {
-    const file = rawFiles[i];
-    const relPath = stripPrefix ? rawPaths[i].slice(stripPrefix.length) : rawPaths[i];
+  for (const item of normalizedItems) {
+    const relPath = stripPrefix ? item.relativePath.slice(stripPrefix.length) : item.relativePath;
     if (!relPath) continue;
-    fileLookup.set(relPath, file);
+    fileLookup.set(relPath, item.file);
     allEntries.push({
       path: relPath,
-      size: file.size,
+      size: item.file.size,
       type: 'blob',
     });
   }
@@ -57,29 +107,35 @@ export async function ingestLocalFolder(
   let readCount = 0;
   let successCount = 0;
 
-  for (const entry of selected) {
-    const file = fileLookup.get(entry.path);
-    if (file) {
-      try {
-        const text = await file.text();
-        if (!text.includes('\u0000')) {
-          entry.content = text;
-          successCount++;
+  await runBoundedPool(
+    selected,
+    concurrency,
+    async (entry) => {
+      const file = fileLookup.get(entry.path);
+      if (file) {
+        try {
+          const text = await file.text();
+          if (signal?.aborted) return;
+          if (!text.includes('\u0000')) {
+            entry.content = text;
+            successCount++;
+          }
+        } catch {
+          entry.fetchError = 'read_failed';
         }
-      } catch {
-        entry.fetchError = 'read_failed';
       }
-    }
-    readCount++;
-    if (readCount % 10 === 0 || readCount === selected.length) {
-      onProgress?.({
-        stage: 'fetching-files',
-        message: `正在离线读取本地文件内容（${readCount}/${selected.length}）...`,
-        current: readCount,
-        total: selected.length,
-      });
-    }
-  }
+      readCount++;
+      if (readCount % 8 === 0 || readCount === selected.length) {
+        onProgress?.({
+          stage: 'fetching-files',
+          message: `正在离线读取本地文件内容（${readCount}/${selected.length}）...`,
+          current: readCount,
+          total: selected.length,
+        });
+      }
+    },
+    signal,
+  );
 
   const repoName = rootName || 'local-repository';
   const merged = allEntries.map((entry) => selectedMap.get(entry.path) ?? entry);
@@ -101,9 +157,12 @@ export async function ingestLocalFolder(
 
 export async function ingestZipArchive(
   zipFile: File,
-  onProgress?: (progress: ScanProgress) => void,
-  maxContentFiles = 500,
+  options: LocalIngestOptions = {},
 ): Promise<RepoSnapshot> {
+  const { signal, onProgress, maxContentFiles = 500, concurrency = 8 } = options;
+
+  throwIfAborted(signal);
+
   onProgress?.({
     stage: 'fetching-tree',
     message: `正在浏览器内解压 ${zipFile.name}...`,
@@ -112,7 +171,10 @@ export async function ingestZipArchive(
   });
 
   const buffer = await zipFile.arrayBuffer();
+  throwIfAborted(signal);
+
   const zip = await JSZip.loadAsync(buffer);
+  throwIfAborted(signal);
 
   const rawEntries: Array<{ rawPath: string; obj: JSZip.JSZipObject }> = [];
   zip.forEach((relativePath, zipEntry) => {
@@ -132,12 +194,11 @@ export async function ingestZipArchive(
   for (const item of rawEntries) {
     const cleanPath = stripPrefix ? item.rawPath.slice(stripPrefix.length) : item.rawPath;
     if (!cleanPath) continue;
-    const uncompressedSize =
-      (item.obj as unknown as { _data?: { uncompressedSize?: number } })._data?.uncompressedSize ?? 0;
     zipLookup.set(cleanPath, item.obj);
+    // Avoid relying on JSZip private `_data` internals; enforce byte size limit after safe decode
     allEntries.push({
       path: cleanPath,
-      size: uncompressedSize,
+      size: 0,
       type: 'blob',
     });
   }
@@ -148,30 +209,41 @@ export async function ingestZipArchive(
   let readCount = 0;
   let successCount = 0;
 
-  for (const entry of selected) {
-    const obj = zipLookup.get(entry.path);
-    if (obj) {
-      try {
-        const text = await obj.async('string');
-        if (!text.includes('\u0000')) {
-          entry.content = text;
-          entry.size = text.length;
-          successCount++;
+  await runBoundedPool(
+    selected,
+    concurrency,
+    async (entry) => {
+      const obj = zipLookup.get(entry.path);
+      if (obj) {
+        try {
+          const bytes = await obj.async('uint8array');
+          if (signal?.aborted) return;
+          entry.size = bytes.byteLength;
+          if (bytes.byteLength <= MAX_TEXT_FILE_BYTES) {
+            const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+            if (!text.includes('\u0000')) {
+              entry.content = text;
+              successCount++;
+            }
+          } else {
+            entry.fetchError = 'too_large';
+          }
+        } catch {
+          entry.fetchError = 'unzip_failed';
         }
-      } catch {
-        entry.fetchError = 'unzip_failed';
       }
-    }
-    readCount++;
-    if (readCount % 10 === 0 || readCount === selected.length) {
-      onProgress?.({
-        stage: 'fetching-files',
-        message: `正在离线解析 ZIP 文本文件（${readCount}/${selected.length}）...`,
-        current: readCount,
-        total: selected.length,
-      });
-    }
-  }
+      readCount++;
+      if (readCount % 8 === 0 || readCount === selected.length) {
+        onProgress?.({
+          stage: 'fetching-files',
+          message: `正在离线解析 ZIP 文本文件（${readCount}/${selected.length}）...`,
+          current: readCount,
+          total: selected.length,
+        });
+      }
+    },
+    signal,
+  );
 
   const fallbackName = zipFile.name.replace(/\.zip$/i, '');
   const repoName = rootName || fallbackName;

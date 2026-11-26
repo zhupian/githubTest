@@ -1,4 +1,5 @@
 import { getExtension, getFileName, isDocOrTestPath, isIgnoredDirectoryPath } from '../fileFilter';
+import { applyTieredDeductions } from '../scoring';
 import type { Finding, RepoFileEntry, Severity } from '../../types/audit';
 
 export interface SecretScanResult {
@@ -144,10 +145,61 @@ function isRealEnvFile(fileName: string): boolean {
   return true;
 }
 
+/**
+ * Redacts all secret patterns covered by SECRET_RULES (plus full/truncated PEM blocks and raw JWTs)
+ * so exported reports, localStorage snapshots, and AI prompts never leak raw credentials.
+ */
+export function redactSecretsInText(input: string): string {
+  if (!input) return input;
+
+  // 1. Redact complete PEM private key blocks first
+  let out = input.replace(
+    /-----BEGIN\s+(?:[A-Z0-9 ]*\s+)?PRIVATE KEY-----[\s\S]*?-----END\s+(?:[A-Z0-9 ]*\s+)?PRIVATE KEY-----/g,
+    '[REDACTED_PRIVATE_KEY]',
+  );
+
+  // 2. Redact truncated/unclosed PEM private key headers and any following key body lines
+  out = out.replace(
+    /-----BEGIN\s+(?:[A-Z0-9 ]*\s+)?PRIVATE KEY-----[\s\S]*/g,
+    '[REDACTED_PRIVATE_KEY]',
+  );
+
+  // 3. Redact raw JWT tokens even outside Bearer headers
+  out = out.replace(
+    /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    (m) => maskSecret(m),
+  );
+
+  // 4. Reuse every detection rule from SECRET_RULES line-by-line so redaction never lags behind detection
+  const lines = out.split(/\r?\n/);
+  const redactedLines = lines.map((line) => {
+    let current = line;
+    for (const rule of SECRET_RULES) {
+      if (rule.ruleId === 'SEC_PRIVATE_KEY_BLOCK') continue;
+      const flags = rule.rx.flags.includes('g') ? rule.rx.flags : `${rule.rx.flags}g`;
+      const globalRx = new RegExp(rule.rx.source, flags);
+      current = current.replace(globalRx, (...args) => {
+        const fullMatch = args[0] as string;
+        const captureIdx = rule.captureIndex ?? 0;
+        const captured = (captureIdx > 0 ? (args[captureIdx] as string | undefined) : fullMatch) ?? fullMatch;
+        if (!captured || isLikelyPlaceholder(captured)) {
+          return fullMatch;
+        }
+        if (rule.ruleId === 'SEC_BEARER_TOKEN' && /[\${}<>]/.test(captured)) {
+          return fullMatch;
+        }
+        return fullMatch.replace(captured, maskSecret(captured));
+      });
+    }
+    return current;
+  });
+
+  return redactedLines.join('\n');
+}
+
 export function analyzeSecrets(files: RepoFileEntry[]): SecretScanResult {
   const findings: Finding[] = [];
   const secretFileSet = new Set<string>();
-  const deductions: { reason: string; points: number }[] = [];
 
   const blobs = files.filter((f) => f.type === 'blob' && !isIgnoredDirectoryPath(f.path));
 
@@ -158,7 +210,6 @@ export function analyzeSecrets(files: RepoFileEntry[]): SecretScanResult {
     const ext = getExtension(file.path);
 
     if (isRealEnvFile(name)) {
-      // Check if content has non-placeholder values
       let hasNonPlaceholderValue = true;
       if (file.content !== undefined) {
         const kvLines = file.content
@@ -210,7 +261,6 @@ export function analyzeSecrets(files: RepoFileEntry[]): SecretScanResult {
   for (const file of blobs) {
     if (!file.content) continue;
     const name = getFileName(file.path).toLowerCase();
-    // Skip obvious template files for generic assignment noise, still scan hard key prefixes
     const isTemplateFile = /^\.env\.(example|sample|template|dist)$/i.test(name);
     const docOrTest = isDocOrTestPath(file.path);
 
@@ -233,7 +283,6 @@ export function analyzeSecrets(files: RepoFileEntry[]): SecretScanResult {
           continue;
         }
 
-        // Ignore f-string / template interpolation in Bearer lines like `Bearer {token}` or `Bearer ${token}`
         if (rule.ruleId === 'SEC_BEARER_TOKEN' && /[\${}<>]/.test(captured)) {
           continue;
         }
@@ -271,51 +320,43 @@ export function analyzeSecrets(files: RepoFileEntry[]): SecretScanResult {
           isDocOrTest: docOrTest,
         });
 
-        // One secret match per line to avoid duplicate alerts
         break;
       }
     }
   }
 
-  // Score calculation
-  let score = 100;
-  const criticalFindings = findings.filter((f) => f.severity === 'critical');
-  const highFindings = findings.filter((f) => f.severity === 'high');
-  const mediumFindings = findings.filter((f) => f.severity === 'medium');
+  const criticalCount = findings.filter((f) => f.severity === 'critical').length;
+  const highCount = findings.filter((f) => f.severity === 'high').length;
+  const mediumCount = findings.filter((f) => f.severity === 'medium').length;
 
-  if (criticalFindings.length > 0) {
-    const drop = Math.min(90, 50 + (criticalFindings.length - 1) * 15);
-    score -= drop;
-    deductions.push({
-      reason: `检出 ${criticalFindings.length} 项高危密钥/私钥/.env 泄露风险`,
-      points: drop,
-    });
-  }
-
-  if (highFindings.length > 0) {
-    const drop = Math.min(35, highFindings.length * 15);
-    score -= drop;
-    deductions.push({
-      reason: `检出 ${highFindings.length} 项硬编码密钥或敏感赋值`,
-      points: drop,
-    });
-  }
-
-  if (mediumFindings.length > 0) {
-    const drop = Math.min(18, mediumFindings.length * 6);
-    score -= drop;
-    deductions.push({
-      reason: `检出 ${mediumFindings.length} 项中危凭据或文档示例风险`,
-      points: drop,
-    });
-  }
+  const { score, deductions } = applyTieredDeductions(100, [
+    {
+      count: criticalCount,
+      base: 50,
+      perExtra: 15,
+      cap: 90,
+      reason: (c) => `检出 ${c} 项高危密钥/私钥/.env 泄露风险`,
+    },
+    {
+      count: highCount,
+      base: 15,
+      cap: 35,
+      reason: (c) => `检出 ${c} 项硬编码密钥或敏感赋值`,
+    },
+    {
+      count: mediumCount,
+      base: 6,
+      cap: 18,
+      reason: (c) => `检出 ${c} 项中危凭据或文档示例风险`,
+    },
+  ]);
 
   return {
     findings,
     secretFiles: Array.from(secretFileSet),
-    hasCriticalSecret: criticalFindings.length > 0,
-    criticalCount: criticalFindings.length,
-    score: Math.max(0, Math.min(100, score)),
+    hasCriticalSecret: criticalCount > 0,
+    criticalCount,
+    score,
     deductions,
   };
 }

@@ -11,7 +11,6 @@ export function parseGitHubUrl(input: string): ParsedGitHubRepo | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  // Support owner/repo shorthand
   const shorthand = trimmed.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/);
   if (shorthand) {
     return { owner: shorthand[1], repo: shorthand[2] };
@@ -36,7 +35,10 @@ export function parseGitHubUrl(input: string): ParsedGitHubRepo | null {
     let branch: string | undefined;
 
     if (segments.length >= 4 && (segments[2] === 'tree' || segments[2] === 'blob')) {
-      branch = decodeURIComponent(segments[3]);
+      // Preserve branch names containing slashes (e.g. feature/foo) for /tree/ links
+      branch = decodeURIComponent(
+        segments[2] === 'tree' ? segments.slice(3).join('/') : segments[3],
+      );
     }
 
     return { owner, repo, branch };
@@ -94,6 +96,29 @@ function formatGitHubError(status: number, headers: Headers, context: string): E
   return new Error(`GitHub 接口请求失败（HTTP ${status}，${context}）。`);
 }
 
+async function fetchGitHubApi(
+  url: string,
+  headers: Record<string, string>,
+  context: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  try {
+    const res = await fetch(url, { headers, signal });
+    if (!res.ok) {
+      throw formatGitHubError(res.status, res.headers, context);
+    }
+    return res;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('已取消扫描。');
+    }
+    if (err instanceof TypeError) {
+      throw new Error('网络不可达或无法连接 GitHub，当前可直接使用本地目录 / ZIP 上传或内置离线示例。');
+    }
+    throw err;
+  }
+}
+
 function encodePathSegments(path: string): string {
   return path
     .split('/')
@@ -135,27 +160,16 @@ export async function fetchGitHubRepository(
     total: 1,
   });
 
-  let repoInfo: GitHubRepoApiResponse;
-  try {
-    const metaRes = await fetch(
-      `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`,
-      { headers, signal },
-    );
-    if (!metaRes.ok) {
-      throw formatGitHubError(metaRes.status, metaRes.headers, `${parsed.owner}/${parsed.repo}`);
-    }
-    repoInfo = (await metaRes.json()) as GitHubRepoApiResponse;
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error('已取消扫描。');
-    }
-    if (err instanceof TypeError) {
-      throw new Error('网络不可达或无法连接 GitHub，当前可直接使用本地目录 / ZIP 上传或内置离线示例。');
-    }
-    throw err;
-  }
+  const metaRes = await fetchGitHubApi(
+    `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`,
+    headers,
+    `${parsed.owner}/${parsed.repo}`,
+    signal,
+  );
+  const repoInfo = (await metaRes.json()) as GitHubRepoApiResponse;
 
   const branch = parsed.branch || repoInfo.default_branch || 'main';
+  const encodedBranch = encodePathSegments(branch);
 
   onProgress?.({
     stage: 'fetching-tree',
@@ -164,13 +178,12 @@ export async function fetchGitHubRepository(
     total: 1,
   });
 
-  const treeRes = await fetch(
-    `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
-    { headers, signal },
+  const treeRes = await fetchGitHubApi(
+    `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/git/trees/${encodedBranch}?recursive=1`,
+    headers,
+    `分支 ${branch}`,
+    signal,
   );
-  if (!treeRes.ok) {
-    throw formatGitHubError(treeRes.status, treeRes.headers, `分支 ${branch}`);
-  }
 
   const treeData = (await treeRes.json()) as GitHubTreeResponse;
   const allEntries: RepoFileEntry[] = (treeData.tree ?? [])
@@ -201,10 +214,9 @@ export async function fetchGitHubRepository(
       const file = selected[idx];
       const encodedPath = encodePathSegments(file.path);
       try {
-        const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/${encodeURIComponent(branch)}/${encodedPath}`;
+        const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/${encodedBranch}/${encodedPath}`;
         let res = await fetch(rawUrl, { signal });
 
-        // Fallback to GitHub Contents API when using a token on private repos
         if (!res.ok && token?.trim()) {
           const apiUrl = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`;
           res = await fetch(apiUrl, {
@@ -218,7 +230,6 @@ export async function fetchGitHubRepository(
 
         if (res.ok) {
           const text = await res.text();
-          // Skip likely binary content containing NUL bytes
           if (!text.includes('\u0000')) {
             file.content = text;
             fetchedSuccess++;

@@ -6,46 +6,62 @@ interface ScoreGaugeProps {
   report: AuditReport;
 }
 
+const GRADE_TONES: Record<
+  AuditReport['grade'],
+  {
+    stroke: string;
+    text: string;
+    badge: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }
+> = {
+  A: {
+    stroke: '#10b981',
+    text: 'text-emerald-600 dark:text-emerald-400',
+    badge:
+      'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
+    icon: ShieldCheck,
+  },
+  B: {
+    stroke: '#2563eb',
+    text: 'text-blue-600 dark:text-blue-400',
+    badge:
+      'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800',
+    icon: ShieldCheck,
+  },
+  C: {
+    stroke: '#f59e0b',
+    text: 'text-amber-600 dark:text-amber-400',
+    badge:
+      'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800',
+    icon: AlertTriangle,
+  },
+  D: {
+    stroke: '#e11d48',
+    text: 'text-rose-600 dark:text-rose-400',
+    badge:
+      'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800',
+    icon: ShieldAlert,
+  },
+};
+
+const GAUGE_CX = 100;
+const GAUGE_BASE_Y = 104;
+const GAUGE_RADIUS = 78;
+const GAUGE_STROKE_WIDTH = 14;
+const GAUGE_ARC_PATH = `M ${GAUGE_CX - GAUGE_RADIUS} ${GAUGE_BASE_Y} A ${GAUGE_RADIUS} ${GAUGE_RADIUS} 0 0 1 ${GAUGE_CX + GAUGE_RADIUS} ${GAUGE_BASE_Y}`;
+
 export const ScoreGauge: React.FC<ScoreGaugeProps> = ({ report }) => {
   const { overallScore, rawWeightedScore, cappedByCritical, capReason, grade, readinessLabel } =
     report;
 
-  const radius = 78;
-  const strokeWidth = 14;
-  const circumference = Math.PI * radius; // semi-circle arc length
+  const circumference = Math.PI * GAUGE_RADIUS;
   const clamped = Math.max(0, Math.min(100, overallScore));
   const dashOffset = circumference * (1 - clamped / 100);
 
-  const tone =
-    grade === 'A'
-      ? {
-          stroke: '#10b981',
-          text: 'text-emerald-600 dark:text-emerald-400',
-          badge: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800',
-          icon: ShieldCheck,
-        }
-      : grade === 'B'
-        ? {
-            stroke: '#2563eb',
-            text: 'text-blue-600 dark:text-blue-400',
-            badge: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800',
-            icon: ShieldCheck,
-          }
-        : grade === 'C'
-          ? {
-              stroke: '#f59e0b',
-              text: 'text-amber-600 dark:text-amber-400',
-              badge: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800',
-              icon: AlertTriangle,
-            }
-          : {
-              stroke: '#e11d48',
-              text: 'text-rose-600 dark:text-rose-400',
-              badge: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800',
-              icon: ShieldAlert,
-            };
-
+  const tone = GRADE_TONES[grade];
   const StatusIcon = tone.icon;
+  const wasActuallyLowered = rawWeightedScore > overallScore;
 
   return (
     <div className="flex flex-col items-center justify-between rounded-2xl border border-slate-200/90 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
@@ -63,27 +79,24 @@ export const ScoreGauge: React.FC<ScoreGaugeProps> = ({ report }) => {
 
       <div className="relative my-2 flex flex-col items-center">
         <svg viewBox="0 0 200 120" className="h-36 w-56 overflow-visible">
-          {/* Background track */}
           <path
-            d="M 22 104 A 78 78 0 0 1 178 104"
+            d={GAUGE_ARC_PATH}
             fill="none"
             stroke="currentColor"
-            strokeWidth={strokeWidth}
+            strokeWidth={GAUGE_STROKE_WIDTH}
             strokeLinecap="round"
             className="text-slate-100 dark:text-slate-800"
           />
-          {/* Progress arc */}
           <path
-            d="M 22 104 A 78 78 0 0 1 178 104"
+            d={GAUGE_ARC_PATH}
             fill="none"
             stroke={tone.stroke}
-            strokeWidth={strokeWidth}
+            strokeWidth={GAUGE_STROKE_WIDTH}
             strokeLinecap="round"
             strokeDasharray={circumference}
             strokeDashoffset={dashOffset}
             style={{ transition: 'stroke-dashoffset 600ms cubic-bezier(0.22, 1, 0.36, 1)' }}
           />
-          {/* Tick marks at 0, 50, 100 */}
           <text x="16" y="118" className="fill-slate-400 text-[9px] font-medium">
             0
           </text>
@@ -106,7 +119,9 @@ export const ScoreGauge: React.FC<ScoreGaugeProps> = ({ report }) => {
       {cappedByCritical ? (
         <div className="mt-3 w-full rounded-xl border border-rose-200 bg-rose-50/90 px-3 py-2 text-xs leading-relaxed text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-300">
           <div className="font-semibold">
-            已触发高危熔断（加权原分 {rawWeightedScore} → 封顶 {overallScore}）
+            {wasActuallyLowered
+              ? `已触发高危熔断（加权原分 ${rawWeightedScore} → 封顶 ${overallScore}）`
+              : `触发高危阻断（加权得分 ${rawWeightedScore} 分）`}
           </div>
           <div className="mt-0.5 text-rose-600/90 dark:text-rose-300/80">{capReason}</div>
         </div>

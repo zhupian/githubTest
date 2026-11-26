@@ -1,4 +1,5 @@
 import { getExtension, getFileName, isIgnoredDirectoryPath } from '../fileFilter';
+import { applyTieredDeductions } from '../scoring';
 import type { Finding, RepoFileEntry } from '../../types/audit';
 
 export interface WindowsScriptResult {
@@ -23,8 +24,6 @@ export function analyzeWindowsScripts(
 ): WindowsScriptResult {
   const findings: Finding[] = [];
   const windowsScripts: string[] = [];
-  const deductions: { reason: string; points: number }[] = [];
-  let score = 100;
 
   const blobs = files.filter((f) => f.type === 'blob' && !isIgnoredDirectoryPath(f.path));
 
@@ -69,7 +68,6 @@ export function analyzeWindowsScripts(
     });
   }
 
-  // Secondary check: Windows-only idioms inside package.json scripts
   for (const file of blobs) {
     if (getFileName(file.path).toLowerCase() !== 'package.json' || !file.content) continue;
     try {
@@ -97,49 +95,38 @@ export function analyzeWindowsScripts(
     }
   }
 
-  // Score calculation
-  if (windowsScripts.length > 0) {
-    const vbsCount = windowsScripts.filter((p) => getExtension(p) === 'vbs').length;
-    if (!hasCrossPlatformStartup) {
-      const baseDrop = Math.min(60, 28 + (windowsScripts.length - 1) * 12);
-      score -= baseDrop;
-      deductions.push({
-        reason: `存在 ${windowsScripts.length} 个 Windows 专用脚本且缺少跨平台替代方案`,
-        points: baseDrop,
-      });
-    } else {
-      const baseDrop = Math.min(35, 12 + (windowsScripts.length - 1) * 7);
-      score -= baseDrop;
-      deductions.push({
-        reason: `包含 ${windowsScripts.length} 个 Windows 专用脚本（已有部分跨平台替代）`,
-        points: baseDrop,
-      });
-    }
+  const vbsCount = windowsScripts.filter((p) => getExtension(p) === 'vbs').length;
+  const pkgWinCount = findings.filter((f) => f.ruleId === 'WIN_PKG_SCRIPT_SYNTAX').length;
 
-    if (vbsCount > 0) {
-      const vbsDrop = Math.min(20, vbsCount * 12);
-      score -= vbsDrop;
-      deductions.push({
-        reason: `包含 ${vbsCount} 个遗留 .vbs 脚本，跨平台与安全兼容性极差`,
-        points: vbsDrop,
-      });
-    }
-  }
-
-  const pkgWinFindings = findings.filter((f) => f.ruleId === 'WIN_PKG_SCRIPT_SYNTAX');
-  if (pkgWinFindings.length > 0) {
-    const drop = Math.min(20, pkgWinFindings.length * 10);
-    score -= drop;
-    deductions.push({
-      reason: `package.json 中有 ${pkgWinFindings.length} 条脚本依赖 Windows 命令语法`,
-      points: drop,
-    });
-  }
+  const { score, deductions } = applyTieredDeductions(100, [
+    {
+      count: windowsScripts.length,
+      base: hasCrossPlatformStartup ? 12 : 28,
+      perExtra: hasCrossPlatformStartup ? 7 : 12,
+      cap: hasCrossPlatformStartup ? 35 : 60,
+      reason: (c) =>
+        hasCrossPlatformStartup
+          ? `包含 ${c} 个 Windows 专用脚本（已有部分跨平台替代）`
+          : `存在 ${c} 个 Windows 专用脚本且缺少跨平台替代方案`,
+    },
+    {
+      count: vbsCount,
+      base: 12,
+      cap: 20,
+      reason: (c) => `包含 ${c} 个遗留 .vbs 脚本，跨平台与安全兼容性极差`,
+    },
+    {
+      count: pkgWinCount,
+      base: 10,
+      cap: 20,
+      reason: (c) => `package.json 中有 ${c} 条脚本依赖 Windows 命令语法`,
+    },
+  ]);
 
   return {
     findings,
     windowsScripts,
-    score: Math.max(0, Math.min(100, score)),
+    score,
     deductions,
   };
 }

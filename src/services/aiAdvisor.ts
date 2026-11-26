@@ -1,4 +1,4 @@
-import { maskSecret } from '../core/rules/secrets';
+import { redactSecretsInText } from '../core/rules/secrets';
 import type { AiProviderConfig, AuditReport } from '../types/audit';
 
 export interface AiPresetOption {
@@ -45,15 +45,6 @@ export const AI_PROVIDER_PRESETS: AiPresetOption[] = [
   },
 ];
 
-function extraRedactText(text: string): string {
-  return text
-    .replace(/sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}/g, (m) => maskSecret(m))
-    .replace(/AKID[A-Za-z0-9]{20,}/g, (m) => maskSecret(m))
-    .replace(/AKIA[0-9A-Z]{16}/g, (m) => maskSecret(m))
-    .replace(/(?:ghp_|github_pat_)[A-Za-z0-9_]{24,}/g, (m) => maskSecret(m))
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
-}
-
 export function buildDesensitizedPrompt(report: AuditReport): string {
   const dimLines = report.dimensions
     .map((d) => `- ${d.label}（权重 ${Math.round(d.weight * 100)}%）：${d.score}/100，${d.summary}`)
@@ -63,12 +54,13 @@ export function buildDesensitizedPrompt(report: AuditReport): string {
     .slice(0, 18)
     .map(
       (f, idx) =>
-        `${idx + 1}. [${f.severity.toUpperCase()}][${f.category}] ${f.title}${f.filePath ? ` (${f.filePath}${f.lineNumber ? `:${f.lineNumber}` : ''})` : ''} — ${extraRedactText(f.description)}`,
+        `${idx + 1}. [${f.severity.toUpperCase()}][${f.category}] ${f.title}${f.filePath ? ` (${f.filePath}${f.lineNumber ? `:${f.lineNumber}` : ''})` : ''} — ${redactSecretsInText(f.description)}`,
     )
     .join('\n');
 
+  // Redact BEFORE truncating so multi-line secrets or PEM blocks are never cut in half unredacted
   const readmePart = report.stats.readmeExcerpt
-    ? extraRedactText(report.stats.readmeExcerpt.slice(0, 800))
+    ? redactSecretsInText(report.stats.readmeExcerpt).slice(0, 800)
     : '（无 README）';
 
   return `你是一名资深研发效能与安全架构师。以下是一份已完成脱敏处理的 Git 仓库“接入体检”扫描摘要，请基于事实给出务实、可直接执行的接入评审结论。
@@ -93,6 +85,21 @@ ${readmePart}
 2. **接入工时与改造阻力预估**（区分阻塞项与可延后项）
 3. **分步落地改造建议**（按 P0/P1/P2 列出具体可执行的动作与示例命令）
 4. **后续 CI 门禁建议**（1-2 条防止同类问题复发的实践）`;
+}
+
+function extractSseChunk(rawLine: string): string {
+  const line = rawLine.trim();
+  if (!line.startsWith('data:')) return '';
+  const payload = line.slice(5).trim();
+  if (!payload || payload === '[DONE]') return '';
+  try {
+    const parsed = JSON.parse(payload) as {
+      choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
+    };
+    return parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? '';
+  } catch {
+    return '';
+  }
 }
 
 export async function streamAiReview(
@@ -153,9 +160,12 @@ export async function streamAiReview(
 
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('text/event-stream') || !res.body) {
-    const json = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
+    let json: { choices?: Array<{ message?: { content?: string } }> };
+    try {
+      json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+    } catch {
+      throw new Error('模型接口返回了非 JSON 响应，请确认 Base URL 指向 OpenAI 兼容的 /chat/completions 接口。');
+    }
     const text = json.choices?.[0]?.message?.content ?? '';
     onDelta(text);
     return text;
@@ -166,32 +176,42 @@ export async function streamAiReview(
   let buffer = '';
   let fullText = '';
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
 
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line.startsWith('data:')) continue;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
-      try {
-        const parsed = JSON.parse(payload) as {
-          choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
-        };
-        const chunk = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? '';
+      for (const rawLine of lines) {
+        const chunk = extractSseChunk(rawLine);
         if (chunk) {
           fullText += chunk;
           onDelta(fullText);
         }
-      } catch {
-        // ignore partial SSE JSON frames
       }
     }
+
+    // Flush decoder and any final SSE frame not terminated by a newline
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split('\n')) {
+        const chunk = extractSseChunk(rawLine);
+        if (chunk) {
+          fullText += chunk;
+          onDelta(fullText);
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('已取消 AI 生成。');
+    }
+    throw err;
+  } finally {
+    reader.releaseLock();
   }
 
   return fullText;

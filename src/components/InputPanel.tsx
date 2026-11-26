@@ -10,6 +10,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { OFFLINE_PRESETS } from '../data/presets';
+import type { LocalFileItem } from '../services/localIngestor';
 import type { PresetRepoMeta, ScanProgress } from '../types/audit';
 
 type TabMode = 'github' | 'offline' | 'presets';
@@ -19,10 +20,69 @@ interface InputPanelProps {
   progress: ScanProgress;
   error: string | null;
   onScanGitHub: (url: string, options: { token?: string; maxFiles: number }) => void;
-  onScanFolder: (files: FileList) => void;
+  onScanFolder: (files: FileList | LocalFileItem[]) => void;
   onScanZip: (file: File) => void;
   onSelectPreset: (preset: PresetRepoMeta) => void;
   onCancel: () => void;
+}
+
+const TONE_DOT: Record<PresetRepoMeta['badgeTone'], string> = {
+  emerald: 'bg-emerald-500',
+  amber: 'bg-amber-500',
+  rose: 'bg-rose-500',
+};
+
+const TONE_BADGE: Record<PresetRepoMeta['badgeTone'], string> = {
+  emerald:
+    'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800',
+  amber:
+    'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
+  rose:
+    'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800',
+};
+
+interface WebkitEntry {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  file?: (success: (file: File) => void, error?: () => void) => void;
+  createReader?: () => {
+    readEntries: (success: (entries: WebkitEntry[]) => void, error?: () => void) => void;
+  };
+}
+
+async function traverseEntry(entry: WebkitEntry, prefix = ''): Promise<LocalFileItem[]> {
+  if (entry.isFile && entry.file) {
+    return new Promise<LocalFileItem[]>((resolve) => {
+      entry.file!(
+        (file) => resolve([{ file, relativePath: prefix ? `${prefix}/${entry.name}` : entry.name }]),
+        () => resolve([]),
+      );
+    });
+  }
+  if (entry.isDirectory && entry.createReader) {
+    const reader = entry.createReader();
+    const childEntries: WebkitEntry[] = [];
+    const readBatch = (): Promise<void> =>
+      new Promise((resolve) => {
+        reader.readEntries(
+          (batch) => {
+            if (batch.length === 0) {
+              resolve();
+            } else {
+              childEntries.push(...batch);
+              void readBatch().then(resolve);
+            }
+          },
+          () => resolve(),
+        );
+      });
+    await readBatch();
+    const dirPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const nested = await Promise.all(childEntries.map((child) => traverseEntry(child, dirPrefix)));
+    return nested.flat();
+  }
+  return [];
 }
 
 export const InputPanel: React.FC<InputPanelProps> = ({
@@ -41,6 +101,7 @@ export const InputPanel: React.FC<InputPanelProps> = ({
   const [githubToken, setGithubToken] = useState('');
   const [maxFiles, setMaxFiles] = useState(120);
   const [dragOver, setDragOver] = useState(false);
+  const [dropHint, setDropHint] = useState<string | null>(null);
 
   const folderInputRef = useRef<HTMLInputElement>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
@@ -48,18 +109,50 @@ export const InputPanel: React.FC<InputPanelProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!repoUrl.trim() || scanning) return;
+    setDropHint(null);
     onScanGitHub(repoUrl.trim(), { token: githubToken.trim() || undefined, maxFiles });
   };
 
-  const handleDrop = (e: React.DragEvent) => {
+  const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
+    setDropHint(null);
     if (scanning) return;
+
     const files = e.dataTransfer.files;
-    if (!files || files.length === 0) return;
     if (files.length === 1 && files[0].name.toLowerCase().endsWith('.zip')) {
       onScanZip(files[0]);
-    } else {
+      return;
+    }
+
+    // Try FileSystemEntry traversal so dropped folders expand recursively with real relative paths
+    const items = e.dataTransfer.items;
+    if (items && items.length > 0) {
+      const entries: WebkitEntry[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const getter = (items[i] as DataTransferItem & { webkitGetAsEntry?: () => WebkitEntry | null })
+          .webkitGetAsEntry;
+        const entry = getter?.call(items[i]);
+        if (entry) entries.push(entry);
+      }
+
+      if (entries.some((entry) => entry.isDirectory)) {
+        const collected = (await Promise.all(entries.map((entry) => traverseEntry(entry)))).flat();
+        if (collected.length > 0) {
+          onScanFolder(collected);
+          return;
+        }
+        setDropHint('未能读取该文件夹内容，请改用下方“选择本地项目文件夹”按钮或上传 ZIP 包。');
+        return;
+      }
+    }
+
+    if (files.length === 1) {
+      setDropHint('请拖拽整个项目文件夹或 .zip 压缩包，单个源码文件无法作为完整仓库体检。');
+      return;
+    }
+
+    if (files.length > 1) {
       onScanFolder(files);
     }
   };
@@ -79,7 +172,6 @@ export const InputPanel: React.FC<InputPanelProps> = ({
           </p>
         </div>
 
-        {/* Mode switch tabs */}
         <div className="inline-flex rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
           {[
             { id: 'github' as const, label: 'GitHub 链接', icon: Github },
@@ -92,7 +184,10 @@ export const InputPanel: React.FC<InputPanelProps> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  setTab(item.id);
+                  setDropHint(null);
+                }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                   active
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
@@ -196,7 +291,6 @@ export const InputPanel: React.FC<InputPanelProps> = ({
             </div>
           )}
 
-          {/* Quick offline presets strip right under input */}
           <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
             <span>无网或快速体验：</span>
             {OFFLINE_PRESETS.map((preset) => (
@@ -207,15 +301,7 @@ export const InputPanel: React.FC<InputPanelProps> = ({
                 onClick={() => onSelectPreset(preset)}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-700"
               >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    preset.badgeTone === 'emerald'
-                      ? 'bg-emerald-500'
-                      : preset.badgeTone === 'amber'
-                        ? 'bg-amber-500'
-                        : 'bg-rose-500'
-                  }`}
-                />
+                <span className={`h-1.5 w-1.5 rounded-full ${TONE_DOT[preset.badgeTone]}`} />
                 {preset.title}
               </button>
             ))}
@@ -231,7 +317,7 @@ export const InputPanel: React.FC<InputPanelProps> = ({
             setDragOver(true);
           }}
           onDragLeave={() => setDragOver(false)}
-          onDrop={handleDrop}
+          onDrop={(e) => void handleDrop(e)}
           className={`mt-4 flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-6 text-center transition ${
             dragOver
               ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/30'
@@ -240,7 +326,7 @@ export const InputPanel: React.FC<InputPanelProps> = ({
         >
           <Upload className="h-8 w-8 text-slate-400" />
           <p className="mt-2 text-sm font-medium text-slate-800 dark:text-slate-100">
-            完全离线体检：选择本地仓库文件夹或拖拽 .zip 压缩包
+            完全离线体检：选择本地仓库文件夹或拖拽项目文件夹 / .zip 压缩包
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             所有文件均在当前浏览器内存解析，不会上传到任何服务器，自动跳过 node_modules 与 .git
@@ -275,6 +361,7 @@ export const InputPanel: React.FC<InputPanelProps> = ({
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {
+                setDropHint(null);
                 onScanFolder(e.target.files);
                 e.target.value = '';
               }
@@ -288,6 +375,7 @@ export const InputPanel: React.FC<InputPanelProps> = ({
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (file) {
+                setDropHint(null);
                 onScanZip(file);
                 e.target.value = '';
               }
@@ -299,49 +387,52 @@ export const InputPanel: React.FC<InputPanelProps> = ({
       {/* Tab 3: Built-in Offline Presets */}
       {tab === 'presets' && (
         <div className="mt-4 grid gap-3 sm:grid-cols-3">
-          {OFFLINE_PRESETS.map((preset) => {
-            const badgeStyle =
-              preset.badgeTone === 'emerald'
-                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
-                : preset.badgeTone === 'amber'
-                  ? 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800'
-                  : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800';
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                disabled={scanning}
-                onClick={() => onSelectPreset(preset)}
-                className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-left transition hover:border-blue-400 hover:bg-white hover:shadow-xs dark:border-slate-800 dark:bg-slate-800/40 dark:hover:border-blue-700 dark:hover:bg-slate-800"
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                      {preset.title}
-                    </span>
-                    <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${badgeStyle}`}>
-                      {preset.badge}
-                    </span>
-                  </div>
-                  <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                    {preset.subtitle}
-                  </p>
+          {OFFLINE_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              disabled={scanning}
+              onClick={() => onSelectPreset(preset)}
+              className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-left transition hover:border-blue-400 hover:bg-white hover:shadow-xs dark:border-slate-800 dark:bg-slate-800/40 dark:hover:border-blue-700 dark:hover:bg-slate-800"
+            >
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                    {preset.title}
+                  </span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${TONE_BADGE[preset.badgeTone]}`}
+                  >
+                    {preset.badge}
+                  </span>
                 </div>
-                <div className="mt-3 text-xs font-medium text-blue-600 dark:text-blue-400">
-                  立即运行离线体检 →
-                </div>
-              </button>
-            );
-          })}
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                  {preset.subtitle}
+                </p>
+              </div>
+              <div className="mt-3 text-xs font-medium text-blue-600 dark:text-blue-400">
+                立即运行离线体检 →
+              </div>
+            </button>
+          ))}
         </div>
       )}
 
-      {/* Progress Bar */}
+      {/* Progress Bar with Cancel button available in all tabs */}
       {scanning && (
         <div className="mt-4 rounded-xl border border-blue-200 bg-blue-50/70 p-3 dark:border-blue-900/60 dark:bg-blue-950/30">
-          <div className="flex items-center justify-between text-xs font-medium text-blue-800 dark:text-blue-200">
+          <div className="flex items-center justify-between gap-2 text-xs font-medium text-blue-800 dark:text-blue-200">
             <span>{progress.message || '正在分析...'}</span>
-            {progress.total > 0 && <span className="tabular-nums">{progressPct}%</span>}
+            <div className="flex items-center gap-2.5">
+              {progress.total > 0 && <span className="tabular-nums">{progressPct}%</span>}
+              <button
+                type="button"
+                onClick={onCancel}
+                className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-rose-700"
+              >
+                停止
+              </button>
+            </div>
           </div>
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-blue-200/70 dark:bg-blue-900">
             <div
@@ -352,10 +443,10 @@ export const InputPanel: React.FC<InputPanelProps> = ({
         </div>
       )}
 
-      {/* Error Alert */}
-      {error && (
+      {/* Drop Hint or Error Alert */}
+      {(dropHint || error) && (
         <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs leading-relaxed text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-300">
-          {error}
+          {dropHint || error}
         </div>
       )}
     </section>

@@ -1,4 +1,6 @@
-import { getFileName, isLockfile, normalizeRepoPath } from '../fileFilter';
+import { getFileName, isIgnoredDirectoryPath, isLockfile, normalizeRepoPath } from '../fileFilter';
+import { clampScore } from '../scoring';
+import { redactSecretsInText } from './secrets';
 import type { CompletenessCheckItem, Finding, RepoFileEntry } from '../../types/audit';
 
 export interface CompletenessResult {
@@ -83,7 +85,7 @@ export function analyzeCompleteness(files: RepoFileEntry[]): CompletenessResult 
   const items: CompletenessCheckItem[] = [];
   const deductions: { reason: string; points: number }[] = [];
 
-  const blobs = files.filter((f) => f.type === 'blob');
+  const blobs = files.filter((f) => f.type === 'blob' && !isIgnoredDirectoryPath(f.path));
 
   // 1. README checks
   const readmeFiles = blobs
@@ -91,8 +93,10 @@ export function analyzeCompleteness(files: RepoFileEntry[]): CompletenessResult 
     .sort((a, b) => a.path.split('/').length - b.path.split('/').length);
 
   const rootReadme = readmeFiles.find((f) => !normalizeRepoPath(f.path).includes('/')) ?? readmeFiles[0];
+  const readmeContentFetched = rootReadme?.content !== undefined;
   const readmeContent = rootReadme?.content ?? '';
-  const readmeExcerpt = readmeContent.trim().slice(0, 1200);
+  // Redact secrets BEFORE truncating so partial PEM blocks or keys never leak into report/storage/AI
+  const readmeExcerpt = redactSecretsInText(readmeContent).trim().slice(0, 1200);
 
   let readmeScore = 35;
   if (!rootReadme) {
@@ -115,6 +119,17 @@ export function analyzeCompleteness(files: RepoFileEntry[]): CompletenessResult 
       description: '仓库中未检测到 README.md，新成员或平台接入时无法获知项目用途、运行前置条件与启动方式。',
       suggestion: '在仓库根目录新增 README.md，至少包含项目简介、运行环境要求、依赖安装命令、环境变量说明与启动步骤。',
     });
+  } else if (!readmeContentFetched) {
+    readmeScore -= 6;
+    deductions.push({ reason: 'README 内容未拉取，无法校验接入说明完整度', points: 6 });
+    items.push({
+      key: 'readme-exists',
+      label: 'README 文档存在性',
+      group: 'readme',
+      status: 'warn',
+      detail: `已找到 ${rootReadme.path}，但未读取到正文内容（${rootReadme.size} 字节），无法校验接入要素`,
+      matchedFiles: [rootReadme.path],
+    });
   } else {
     const trimmedLen = readmeContent.trim().length;
     const hasInstall =
@@ -128,7 +143,7 @@ export function analyzeCompleteness(files: RepoFileEntry[]): CompletenessResult 
     const hasEnvOrConfig =
       /(\.env|环境变量|environment\s+var|config|配置|token|api_key|port)/i.test(readmeContent);
 
-    if (trimmedLen < 120 && readmeContent.length > 0) {
+    if (trimmedLen < 120) {
       readmeScore -= 14;
       deductions.push({ reason: 'README 内容过于简略（不足 120 字）', points: 14 });
       items.push({
@@ -155,53 +170,54 @@ export function analyzeCompleteness(files: RepoFileEntry[]): CompletenessResult 
         label: 'README 文档存在性',
         group: 'readme',
         status: 'pass',
-        detail: `已找到 ${rootReadme.path}（${trimmedLen || rootReadme.size} 字符）`,
+        detail: `已找到 ${rootReadme.path}（${trimmedLen} 字符）`,
         matchedFiles: [rootReadme.path],
       });
     }
 
-    if (readmeContent.length > 0) {
-      const missingParts: string[] = [];
-      if (!hasInstall) {
-        readmeScore -= 8;
-        missingParts.push('依赖安装/环境要求');
-        deductions.push({ reason: 'README 缺少依赖安装或环境要求说明', points: 8 });
-      }
-      if (!hasUsage) {
-        readmeScore -= 8;
-        missingParts.push('启动/使用命令');
-        deductions.push({ reason: 'README 缺少明确的启动或运行命令', points: 8 });
-      }
-      if (!hasEnvOrConfig) {
-        readmeScore -= 5;
-        missingParts.push('配置/环境变量说明');
-        deductions.push({ reason: 'README 缺少配置项或环境变量说明', points: 5 });
-      }
+    const missingParts: string[] = [];
+    if (!hasInstall) {
+      readmeScore -= 8;
+      missingParts.push('依赖安装/环境要求');
+      deductions.push({ reason: 'README 缺少依赖安装或环境要求说明', points: 8 });
+    }
+    if (!hasUsage) {
+      readmeScore -= 8;
+      missingParts.push('启动/使用命令');
+      deductions.push({ reason: 'README 缺少明确的启动或运行命令', points: 8 });
+    }
+    if (!hasEnvOrConfig) {
+      readmeScore -= 5;
+      missingParts.push('配置/环境变量说明');
+      deductions.push({ reason: 'README 缺少配置项或环境变量说明', points: 5 });
+    }
 
-      items.push({
-        key: 'readme-sections',
-        label: 'README 接入要素覆盖',
-        group: 'readme',
-        status: missingParts.length === 0 ? 'pass' : missingParts.length === 1 ? 'warn' : 'fail',
-        detail:
-          missingParts.length === 0
-            ? '已覆盖安装依赖、启动命令与配置说明'
-            : `缺少：${missingParts.join('、')}`,
-        matchedFiles: [rootReadme.path],
+    const sectionStatus: CompletenessCheckItem['status'] =
+      missingParts.length === 0 ? 'pass' : missingParts.length === 1 ? 'warn' : 'fail';
+
+    items.push({
+      key: 'readme-sections',
+      label: 'README 接入要素覆盖',
+      group: 'readme',
+      status: sectionStatus,
+      detail:
+        missingParts.length === 0
+          ? '已覆盖安装依赖、启动命令与配置说明'
+          : `缺少：${missingParts.join('、')}`,
+      matchedFiles: [rootReadme.path],
+    });
+
+    if (missingParts.length > 0) {
+      findings.push({
+        id: 'comp-readme-sections',
+        category: 'completeness',
+        severity: missingParts.length >= 2 ? 'medium' : 'low',
+        ruleId: 'COMP_README_INCOMPLETE',
+        title: `README 缺少关键接入章节（${missingParts.join('、')}）`,
+        description: `分析 ${rootReadme.path} 文本后，未发现清晰的${missingParts.join('、')}指引。`,
+        filePath: rootReadme.path,
+        suggestion: `在 ${rootReadme.path} 中补充带代码块的${missingParts.join('、')}段落，确保开箱可复现。`,
       });
-
-      if (missingParts.length > 0) {
-        findings.push({
-          id: 'comp-readme-sections',
-          category: 'completeness',
-          severity: missingParts.length >= 2 ? 'medium' : 'low',
-          ruleId: 'COMP_README_INCOMPLETE',
-          title: `README 缺少关键接入章节（${missingParts.join('、')}）`,
-          description: `分析 ${rootReadme.path} 文本后，未发现清晰的${missingParts.join('、')}指引。`,
-          filePath: rootReadme.path,
-          suggestion: `在 ${rootReadme.path} 中补充带代码块的${missingParts.join('、')}段落，确保开箱可复现。`,
-        });
-      }
     }
   }
 
@@ -320,7 +336,6 @@ export function analyzeCompleteness(files: RepoFileEntry[]): CompletenessResult 
             hasPkgScripts = true;
             pkgScriptNames = runnable;
             startupAssets.push(`${file.path} (scripts: ${runnable.join(', ')})`);
-            // Check if scripts are not purely Windows-only commands
             const allWinOnly = runnable.every((k) =>
               /\b(set\s+[A-Z0-9_]+=|xcopy\s+|cmd\s+\/c|powershell\b|\.bat\b|\.ps1\b)/i.test(
                 parsed.scripts![k] ?? '',
@@ -399,7 +414,6 @@ export function analyzeCompleteness(files: RepoFileEntry[]): CompletenessResult 
     });
   }
 
-  // Env template check (only penalize slightly if env vars are actually used in code)
   if (detectedEnvKeys.length > 0 && !hasEnvExample) {
     startupScore = Math.max(0, startupScore - 6);
     deductions.push({ reason: '代码读取了环境变量但缺少 .env.example 模板', points: 6 });
@@ -433,8 +447,6 @@ export function analyzeCompleteness(files: RepoFileEntry[]): CompletenessResult 
     });
   }
 
-  const totalScore = Math.max(0, Math.min(100, Math.round(readmeScore + depScore + startupScore)));
-
   return {
     items,
     findings,
@@ -445,7 +457,7 @@ export function analyzeCompleteness(files: RepoFileEntry[]): CompletenessResult 
     hasEnvExample,
     readmeExcerpt,
     detectedEnvKeys,
-    score: totalScore,
+    score: clampScore(readmeScore + depScore + startupScore),
     deductions,
   };
 }

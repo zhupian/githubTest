@@ -18,11 +18,16 @@ import {
 } from 'lucide-react';
 import { runRepositoryAudit } from './core/auditEngine';
 import { fetchGitHubRepository } from './services/githubIngestor';
-import { ingestLocalFolder, ingestZipArchive } from './services/localIngestor';
+import {
+  ingestLocalFolder,
+  ingestZipArchive,
+  type LocalFileItem,
+} from './services/localIngestor';
 import type {
   AiReviewResult,
   AuditReport,
   PresetRepoMeta,
+  RepoSnapshot,
   RiskCategory,
   ScanProgress,
   Severity,
@@ -52,6 +57,10 @@ const IDLE_PROGRESS: ScanProgress = {
   total: 0,
 };
 
+function yieldToBrowser(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<'light' | 'dark'>(loadTheme);
   const [isOnline, setIsOnline] = useState<boolean>(
@@ -60,10 +69,7 @@ export const App: React.FC = () => {
   const [history, setHistory] = useState<AuditReport[]>(loadHistory);
   const [historyOpen, setHistoryOpen] = useState(false);
 
-  const [report, setReport] = useState<AuditReport | null>(() => {
-    const cached = loadHistory();
-    return cached[0] ?? null;
-  });
+  const [report, setReport] = useState<AuditReport | null>(() => history[0] ?? null);
 
   const [scanning, setScanning] = useState(false);
   const [progress, setProgress] = useState<ScanProgress>(IDLE_PROGRESS);
@@ -92,6 +98,12 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
   const commitReport = (nextReport: AuditReport) => {
     setReport(nextReport);
     setSeverityFilter('all');
@@ -99,9 +111,9 @@ export const App: React.FC = () => {
     setHistory(saveReportToHistory(nextReport));
   };
 
-  const handleScanGitHub = async (
-    url: string,
-    options: { token?: string; maxFiles: number },
+  const runScan = async (
+    ingest: (signal: AbortSignal) => Promise<RepoSnapshot>,
+    fallbackMessage: string,
   ) => {
     setError(null);
     setScanning(true);
@@ -109,54 +121,66 @@ export const App: React.FC = () => {
     abortRef.current = controller;
 
     try {
-      const snapshot = await fetchGitHubRepository(url, {
-        token: options.token,
-        maxContentFiles: options.maxFiles,
-        signal: controller.signal,
-        onProgress: setProgress,
+      const snapshot = await ingest(controller.signal);
+      if (controller.signal.aborted) return;
+
+      setProgress({
+        stage: 'analyzing',
+        message: '正在执行四维体检与评分计算...',
+        current: 1,
+        total: 1,
       });
-      setProgress({ stage: 'analyzing', message: '正在执行四维体检与评分计算...', current: 1, total: 1 });
+      await yieldToBrowser();
+      if (controller.signal.aborted) return;
+
       const result = runRepositoryAudit(snapshot);
       commitReport(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '扫描仓库失败');
+      if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : fallbackMessage);
+      }
     } finally {
       setScanning(false);
       setProgress(IDLE_PROGRESS);
-      abortRef.current = null;
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
     }
   };
 
-  const handleScanFolder = async (files: FileList) => {
-    setError(null);
-    setScanning(true);
-    try {
-      const snapshot = await ingestLocalFolder(files, setProgress);
-      setProgress({ stage: 'analyzing', message: '正在执行离线规则分析...', current: 1, total: 1 });
-      const result = runRepositoryAudit(snapshot);
-      commitReport(result);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '读取本地目录失败');
-    } finally {
-      setScanning(false);
-      setProgress(IDLE_PROGRESS);
-    }
+  const handleScanGitHub = (url: string, options: { token?: string; maxFiles: number }) => {
+    void runScan(
+      (signal) =>
+        fetchGitHubRepository(url, {
+          token: options.token,
+          maxContentFiles: options.maxFiles,
+          signal,
+          onProgress: setProgress,
+        }),
+      '扫描仓库失败',
+    );
   };
 
-  const handleScanZip = async (file: File) => {
-    setError(null);
-    setScanning(true);
-    try {
-      const snapshot = await ingestZipArchive(file, setProgress);
-      setProgress({ stage: 'analyzing', message: '正在执行离线规则分析...', current: 1, total: 1 });
-      const result = runRepositoryAudit(snapshot);
-      commitReport(result);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '解压或分析 ZIP 失败');
-    } finally {
-      setScanning(false);
-      setProgress(IDLE_PROGRESS);
-    }
+  const handleScanFolder = (files: FileList | LocalFileItem[]) => {
+    void runScan(
+      (signal) =>
+        ingestLocalFolder(files, {
+          signal,
+          onProgress: setProgress,
+        }),
+      '读取本地目录失败',
+    );
+  };
+
+  const handleScanZip = (file: File) => {
+    void runScan(
+      (signal) =>
+        ingestZipArchive(file, {
+          signal,
+          onProgress: setProgress,
+        }),
+      '解压或分析 ZIP 失败',
+    );
   };
 
   const handleSelectPreset = (preset: PresetRepoMeta) => {
@@ -215,7 +239,6 @@ export const App: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2">
-            {/* Online/Offline pill */}
             <span
               className={`hidden items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium md:inline-flex ${
                 isOnline
@@ -337,7 +360,6 @@ export const App: React.FC = () => {
                 </div>
               </div>
 
-              {/* 4 quick KPI counters */}
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -396,6 +418,7 @@ export const App: React.FC = () => {
 
             {/* Risk Explorer */}
             <RiskExplorer
+              key={report.id}
               findings={report.findings}
               severityFilter={severityFilter}
               categoryFilter={categoryFilter}
